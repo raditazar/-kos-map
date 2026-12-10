@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kos Map</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.css">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">Kos<span>Map</span></div>
+
+  <div class="pop-wrap">
+    <button class="btn primary" data-pop="scanPop">＋ Scan area</button>
+    <div class="pop" id="scanPop">
+      <h3>Scan area baru</h3>
+      <label class="field">Titik pusat
+        <select id="preset"><option value="">Pilih preset…</option></select>
+      </label>
+      <button class="btn block pick-btn" id="pickBtn" type="button">⌖ Atau tandai titik di peta</button>
+      <label class="field">Radius <b id="radiusVal">1000 m</b>
+        <input type="range" id="radius" min="300" max="3000" step="100" value="1000">
+      </label>
+      <div class="two">
+        <label class="field">Harga min<input type="number" id="scanMin" value="1000000" step="100000"></label>
+        <label class="field">Harga max<input type="number" id="scanMax" value="3500000" step="100000"></label>
+      </div>
+      <div class="checks" id="srcChecks">
+        <label><input type="checkbox" value="mamikos" checked> Mamikos</label>
+        <label><input type="checkbox" value="rukita" checked> Rukita</label>
+        <label><input type="checkbox" value="gmaps" checked> Google Maps</label>
+      </div>
+      <button class="btn primary block" id="scanBtn" disabled>Scan lokasi ini</button>
+      <p class="hint" id="scanHint">Pilih preset atau klik peta, lalu atur radius.</p>
+      <h3 class="mt">Hasil scan tersimpan</h3>
+      <div id="scanList" class="scan-list"></div>
+    </div>
+  </div>
+
+  <nav class="filters">
+    <div class="pop-wrap"><button class="chip" data-pop="popTipe" id="chipTipe">Tipe</button>
+      <div class="pop" id="popTipe">
+        <div class="checks col" id="genderChecks">
+          <label><input type="checkbox" value="putra" checked> Putra</label>
+          <label><input type="checkbox" value="campur" checked> Campur</label>
+          <label><input type="checkbox" value="putri"> Putri</label>
+          <label><input type="checkbox" value="unknown" checked> Belum diketahui</label>
+        </div>
+      </div>
+    </div>
+    <div class="pop-wrap"><button class="chip" data-pop="popHarga" id="chipHarga">Harga</button>
+      <div class="pop" id="popHarga">
+        <div class="two">
+          <label class="field">Min<input type="number" id="fMin" value="1500000" step="100000"></label>
+          <label class="field">Max<input type="number" id="fMax" value="3000000" step="100000"></label>
+        </div>
+        <label class="check"><input type="checkbox" id="fNoPrice" checked> Tampilkan yang belum ada harga</label>
+      </div>
+    </div>
+    <div class="pop-wrap"><button class="chip" data-pop="popFas" id="chipFas">Fasilitas</button>
+      <div class="pop wide" id="popFas">
+        <h4>Harus ada <span class="hint">(menyaring daftar)</span></h4>
+        <div class="checks" id="facMust"></div>
+        <h4>Wajib untuk skor cocok <span class="hint">(menaikkan skor, tidak menyaring)</span></h4>
+        <div class="checks" id="facReq"></div>
+      </div>
+    </div>
+    <div class="pop-wrap"><button class="chip" data-pop="popWaktu" id="chipWaktu">Waktu</button>
+      <div class="pop" id="popWaktu">
+        <label class="field">Maks ke AXA <b id="axaVal"></b><input type="range" id="fAxa" min="5" max="90" value="90"></label>
+        <label class="field">Maks ke CEO <b id="ceoVal"></b><input type="range" id="fCeo" min="10" max="120" value="120"></label>
+        <label class="field">Maks ke Menara Palma <b id="palmaVal"></b><input type="range" id="fPalma" min="5" max="90" value="90"></label>
+        <label class="field">Maks waktu gabungan 60:40 <b id="blendVal"></b><input type="range" id="fBlend" min="10" max="90" value="90"></label>
+      </div>
+    </div>
+    <div class="pop-wrap"><button class="chip" data-pop="popData" id="chipData">Data ≥ 40</button>
+      <div class="pop" id="popData">
+        <label class="field">Skor kelengkapan minimal <b id="dataVal">40</b>
+          <input type="range" id="fData" min="0" max="100" step="5" value="40"></label>
+        <p class="hint">Bobot: harga 25 · telepon 20 · foto 15 · ulasan 15 · tipe jelas 10 · fasilitas 10 · multi-sumber 5</p>
+      </div>
+    </div>
+    <button class="chip" id="chipShort">♡ Shortlist</button>
+  </nav>
+
+  <div class="right">
+    <select id="sort" class="sel">
+      <option value="match">Paling cocok</option>
+      <option value="blend">Waktu gabungan</option>
+      <option value="axa">Terdekat AXA</option>
+      <option value="palma">Terdekat Menara Palma</option>
+      <option value="price">Termurah</option>
+      <option value="rating">Rating</option>
+    </select>
+    <button class="btn" id="exportBtn">Ekspor</button>
+  </div>
+</header>
+
+<div class="layout">
+  <section id="results">
+    <div id="scanBanner" hidden>
+      <div class="banner-row"><b id="bannerTitle">Sedang scan…</b><span id="bannerSrc"></span></div>
+      <div class="bar"><i id="bannerBar"></i></div>
+    </div>
+    <div id="listLoading" hidden><i></i><span>Memuat data…</span></div>
+    <div class="results-head">
+      <h2 id="resultTitle">Belum ada data</h2>
+      <button class="link" id="showMinimal" hidden></button>
+    </div>
+    <div id="grid" class="grid"></div>
+    <div id="empty" class="empty">
+      <div class="empty-ill">⌖</div>
+      <h3>Mulai dengan scan area</h3>
+      <p>Klik <b>＋ Scan area</b>, pilih preset (misalnya <i>Titik seimbang 60:40</i>) atau klik peta, lalu tekan Scan. Hasil muncul bertahap selama scan berjalan.</p>
+    </div>
+  </section>
+  <aside id="mapWrap"><div id="map"></div>
+    <div id="pickHint" hidden>
+      <span class="dot"></span>
+      <div><b>Mode tandai titik</b><span>Klik peta untuk menaruh titik pusat scan. Geser peta tetap bisa dengan tarik.</span></div>
+      <button class="btn" id="pickCancel" type="button">Batal (Esc)</button>
+    </div>
+  </aside>
+</div>
+
+<!-- detail -->
+<div class="modal" id="detailModal" hidden>
+  <div class="modal-card wide">
+    <button class="x" data-close>×</button>
+    <div id="detailBody"></div>
+  </div>
+</div>
+
+<!-- compare -->
+<div id="compareTray" hidden>
+  <div id="compareThumbs"></div>
+  <button class="btn primary" id="compareOpen">Bandingkan</button>
+  <button class="link" id="compareClear">Kosongkan</button>
+</div>
+<div class="modal" id="compareModal" hidden>
+  <div class="modal-card xwide">
+    <button class="x" data-close>×</button>
+    <h2>Bandingkan kos</h2>
+    <div class="cmp-scroll"><table id="compareTable"></table></div>
+  </div>
+</div>
+
+<!-- lightbox -->
+<div id="lightbox" hidden>
+  <div class="lb-top"><span id="lbCount"></span>
+    <div class="lb-tools">
+      <button id="lbOut" title="Perkecil">−</button><button id="lbReset" title="Ukuran awal">1:1</button><button id="lbIn" title="Perbesar">＋</button>
+      <button id="lbClose" title="Tutup (Esc)">×</button>
+    </div>
+  </div>
+  <div class="lb-stage" id="lbStage"><img id="lbImg" alt="" referrerpolicy="no-referrer" draggable="false"></div>
+  <button class="lb-nav prev" id="lbPrev">‹</button><button class="lb-nav next" id="lbNext">›</button>
+  <div class="lb-strip" id="lbStrip"></div>
+</div>
+
+<div id="toast" hidden></div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/leaflet.markercluster@1.5.3/dist/leaflet.markercluster.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

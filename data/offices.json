@@ -1,0 +1,5 @@
+[
+  {"id": "axa", "name": "AXA Tower", "address": "Jl. Prof. Dr. Satrio Kav 18, Kuningan", "lat": -6.2244877, "lng": 106.8286608},
+  {"id": "ceo", "name": "CEO Building", "address": "Jl. TB Simatupang No. 18C, Cilandak", "lat": -6.2917142, "lng": 106.7974048},
+  {"id": "palma", "name": "Menara Palma", "address": "Jl. HR Rasuna Said Blok X2 Kav 6, Kuningan", "lat": -6.2268668, "lng": 106.8334201}
+]

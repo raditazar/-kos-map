@@ -1,0 +1,39 @@
+{
+  "_note": "Koordinat stasiun dari Google Maps (Des 2026). 'min' = menit kumulatif perkiraan dari ujung jalur, bukan jadwal resmi.",
+  "transfer": {"station": "Dukuh Atas", "minutes": 8},
+  "lines": [
+    {
+      "id": "mrt",
+      "name": "MRT Utara-Selatan",
+      "color": "#1d4f91",
+      "stations": [
+        {"name": "Lebak Bulus Grab", "lat": -6.2892828, "lng": 106.7749906, "min": 0},
+        {"name": "Fatmawati Indomaret", "lat": -6.29245, "lng": 106.79246, "min": 3},
+        {"name": "Cipete Raya", "lat": -6.2782646, "lng": 106.797322, "min": 5},
+        {"name": "Haji Nawi", "lat": -6.2666813, "lng": 106.7973327, "min": 7},
+        {"name": "Blok A", "lat": -6.2557533, "lng": 106.7971347, "min": 9},
+        {"name": "Blok M BCA", "lat": -6.24447, "lng": 106.7981, "min": 11},
+        {"name": "ASEAN", "lat": -6.2387143, "lng": 106.7986087, "min": 13},
+        {"name": "Senayan Mastercard", "lat": -6.2267406, "lng": 106.8024774, "min": 15},
+        {"name": "Istora Mandiri", "lat": -6.2223613, "lng": 106.8085887, "min": 17},
+        {"name": "Bendungan Hilir", "lat": -6.215, "lng": 106.81795, "min": 19},
+        {"name": "Setiabudi Astra", "lat": -6.2088638, "lng": 106.8214953, "min": 21},
+        {"name": "Dukuh Atas", "lat": -6.2007972, "lng": 106.8227961, "min": 23},
+        {"name": "Bundaran HI", "lat": -6.1918813, "lng": 106.8229554, "min": 25}
+      ]
+    },
+    {
+      "id": "lrt",
+      "name": "LRT Jabodebek",
+      "color": "#c8102e",
+      "stations": [
+        {"name": "Dukuh Atas", "lat": -6.2048474, "lng": 106.8254857, "min": 0},
+        {"name": "Setiabudi", "lat": -6.2092939, "lng": 106.8302175, "min": 2},
+        {"name": "Rasuna Said", "lat": -6.2225265, "lng": 106.8324753, "min": 4},
+        {"name": "Kuningan", "lat": -6.22863, "lng": 106.83306, "min": 6},
+        {"name": "Pancoran", "lat": -6.2421012, "lng": 106.8383597, "min": 9},
+        {"name": "Cikoko", "lat": -6.243474, "lng": 106.8570138, "min": 11}
+      ]
+    }
+  ]
+}
