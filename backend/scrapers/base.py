@@ -24,3 +24,10 @@ def check_block(text: str, url: str = ""):
     low = text[:20000].lower()
     if "consent.google" in url or "/sorry/" in url or "unusual traffic" in low or "captcha" in low and "recaptcha" not in low:
         raise Blocked(f"Situs memblokir atau minta verifikasi: {url[:80]}")
+
+
+def checked_html(response):
+    if response.status_code == 429:
+        raise Blocked("Batas permintaan tercapai. Coba lagi nanti.")
+    check_block(response.text, str(response.url))
+    return response.raise_for_status().text

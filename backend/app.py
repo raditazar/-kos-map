@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import List, Optional
 
@@ -11,7 +12,13 @@ from .facilities import LABELS
 
 FRONTEND = Path(__file__).resolve().parent.parent / "frontend"
 
-app = FastAPI(title="Kos Map")
+@asynccontextmanager
+async def lifespan(app):
+    db.interrupt_scans()
+    yield
+
+
+app = FastAPI(title="Kos Map", lifespan=lifespan)
 db.init()
 
 PRESETS = [
@@ -25,8 +32,9 @@ PRESETS = [
 
 
 class ScanReq(BaseModel):
-    lat: float
-    lng: float
+    lat: float = Field(ge=-85, le=85)
+    lng: float = Field(ge=-180, le=180)
+    force_refresh: bool = False
     radius_m: int = Field(1000, ge=200, le=3000)
     price_min: int = 1_000_000
     price_max: int = 3_500_000
@@ -63,12 +71,14 @@ def config():
 
 @app.post("/api/scan")
 def start_scan(req: ScanReq):
-    sources = [s for s in req.sources if s in jobs.ALL_SOURCES]
+    if not 0 <= req.price_min <= req.price_max <= 10**12:
+        raise HTTPException(400, "Rentang harga tidak valid")
+    sources = [s for s in jobs.ALL_SOURCES if s in req.sources]
     if not sources:
         raise HTTPException(400, "Pilih minimal satu sumber")
     sid = db.create_scan(req.lat, req.lng, req.radius_m, req.price_min, req.price_max)
     db.update_scan(sid, progress={"sources": {s: {"status": "menunggu", "count": 0} for s in sources}, "log": []})
-    jobs.start(sid, req.lat, req.lng, req.radius_m, req.price_min, req.price_max, sources)
+    jobs.start(sid, req.lat, req.lng, req.radius_m, req.price_min, req.price_max, sources, req.force_refresh)
     return {"scan_id": sid}
 
 
@@ -80,17 +90,35 @@ def scan_status(scan_id: int):
     return s
 
 
+@app.post("/api/scan/{scan_id}/cancel")
+def cancel(scan_id: int):
+    scan_status(scan_id)
+    if not jobs.cancel(scan_id):
+        raise HTTPException(409, "Scan sudah berhenti")
+    return {"ok": True}
+
+
+@app.post("/api/scan/{scan_id}/retry")
+def retry(scan_id: int, source: str):
+    scan = scan_status(scan_id)
+    info = scan["progress"].get("sources", {}).get(source, {})
+    if scan["status"] in ("queued", "running") or info.get("status") not in ("gagal", "diblokir"):
+        raise HTTPException(409, "Sumber tidak dapat diulang")
+    return start_scan(ScanReq(**scan, sources=[source],
+                              force_refresh=scan["progress"].get("force_refresh", False)))
+
+
 @app.get("/api/scans")
 def scans():
     return db.list_scans()
 
 
 def _items(scan_ids, include_shortlist=False):
-    ids = set(db.scan_kos_ids(scan_ids)) if scan_ids else set()
+    ids = db.scan_kos_ids(scan_ids, within_radius=True)
     sl = db.shortlist_all()
     if include_shortlist:
         ids |= {k for k, v in sl.items() if v.get("status")}
-    recs = [r for r in db.all_kos() if r["id"] in ids]
+    recs = db.records_for(ids)
     out = []
     for g in merge.group(recs):
         if g["lat"] is None:  # putri is kept; the UI filters by type

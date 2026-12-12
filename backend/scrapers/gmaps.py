@@ -9,7 +9,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
 
-from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout
 
 from .. import db
 from ..facilities import from_text
@@ -144,64 +144,47 @@ async def _guarded(ctx, pages, i, fn, *args):
 
 
 async def _list_tile(page, q, tla, tln):
-    await page.goto(f"https://www.google.com/maps/search/{quote(q)}/@{tla},{tln},17z?hl=id",
+    response = await page.goto(f"https://www.google.com/maps/search/{quote(q)}/@{tla},{tln},17z?hl=id",
                     wait_until="domcontentloaded")
+    if response and response.status == 429:
+        raise Blocked("Google Maps membatasi permintaan. Coba lagi nanti.")
     try:
         await page.wait_for_selector('div[role="feed"] a[href*="/maps/place/"]', timeout=8000)
     except Exception:
         pass
-    await page.wait_for_timeout(500)
     await _check(page)
     feed = page.locator('div[role="feed"]')
     if await feed.count() == 0:
-        return []
-    last, flat = -1, 0
+        return None
+    last, flat = 0, 0
+    complete = False
     for _ in range(20):
         await feed.evaluate("e => e.scrollBy(0, 4000)")
-        await page.wait_for_timeout(1100)
+        try:
+            await page.wait_for_function("""n => document.querySelectorAll('div[role=feed] a[href*="/maps/place/"]').length > n
+                || /Anda telah mencapai akhir daftar|You've reached the end/.test(document.body.innerText)""",
+                                         arg=last, timeout=1800, polling=150)
+        except PlaywrightTimeout:
+            pass
         n = await page.locator('div[role="feed"] a[href*="/maps/place/"]').count()
         end = (await page.locator("text=Anda telah mencapai akhir daftar").count()
                or await page.locator("text=You've reached the end").count())
         if end:
+            complete = True
             break
         flat = flat + 1 if n <= last else 0
         if flat >= 2:  # no new results twice in a row
             break
         last = max(last, n)
-    return await page.evaluate(_FEED_JS)
-
-
-async def _list_places(ctx, pages, lat, lng, radius_m, log, stop):
-    found = {}
-    todo = [(q, la, ln) for (la, ln) in _tiles(lat, lng, radius_m) for q in QUERIES]
-    total, done = len(todo), [0]
-    queue = list(todo)
-
-    async def worker(i):
-        while queue and not stop.err:
-            q, tla, tln = queue.pop(0)
-            try:
-                items = await _guarded(ctx, pages, i, _list_tile, q, tla, tln) or []
-            except Blocked as e:
-                stop.err = e
-                return
-            for it in items:
-                la, ln = _coords(it["href"])
-                if la is None or haversine_m(lat, lng, la, ln) > radius_m:
-                    continue
-                pid = _place_id(it["href"])
-                found.setdefault(pid, {**it, "lat": la, "lng": ln, "pid": pid})
-            done[0] += 1
-            log(f"Google Maps: area {done[0]}/{total} -> {len(found)} tempat dalam radius")
-            await _sleep(0.6, 1.2)
-
-    await asyncio.gather(*(worker(i) for i in range(len(pages))))
-    return list(found.values())
+    await _check(page)
+    return await page.evaluate(_FEED_JS), complete
 
 
 async def _detail(page, href):
     for attempt in range(3):
-        await page.goto(href, wait_until="domcontentloaded")
+        response = await page.goto(href, wait_until="domcontentloaded")
+        if response and response.status == 429:
+            raise Blocked("Google Maps membatasi permintaan. Coba lagi nanti.")
         try:
             await page.wait_for_selector("h1", timeout=10000)
         except Exception:
@@ -210,7 +193,8 @@ async def _detail(page, href):
             await page.wait_for_selector('button[data-item-id="address"], div.F7nice', timeout=3000)
         except Exception:
             pass
-        await page.wait_for_timeout(700 + attempt * 2000)
+        if attempt:
+            await page.wait_for_timeout(attempt * 2000)
         await _check(page)
         d = await page.evaluate(_DETAIL_JS)
         if d.get("title") and _OFFLINE not in d["title"].lower():
@@ -249,82 +233,163 @@ def _detail_record(kos_id, p, d):
     }
 
 
-async def _scan(lat, lng, radius_m, log, emit):
+async def _scan(lat, lng, radius_m, log, emit, check, force):
     from playwright.async_api import async_playwright
 
-    stop = _Stop()
     STATS.update(retry=0, tab_reset=0)
+    fresh = {} if force else db.fresh_locations("gmaps", CACHE_TTL_S)
+    queue, found, details, attempted = [], {}, {}, set()
+    ids, pending, selected = [], [], set()
+    total = cached = failed = 0
+
+    def collect(items):
+        for item in items:
+            la, ln = _coords(item["href"])
+            if la is None or haversine_m(lat, lng, la, ln) > radius_m:
+                continue
+            key = "gmaps:" + _place_id(item["href"])
+            found.setdefault(key, {**item, "lat": la, "lng": ln})
+
+    def nearest():
+        keys = [key for key, p in found.items() if _KOS_RE.search(p["name"] or "")]
+        return sorted(keys, key=lambda k: haversine_m(lat, lng, found[k]["lat"], found[k]["lng"]))[:MAX_DETAILS]
+
+    def needs_detail(key):
+        rating, reviews = _card_rating(found[key].get("text"))
+        return key not in fresh and rating is not None and reviews >= MIN_REVIEWS
+
+    for la, ln in _tiles(lat, lng, radius_m):
+        for q in QUERIES:
+            check()
+            total += 1
+            key = f"{q}@{la},{ln},17z"
+            items = None if force else db.cached_search(key)
+            if items is None:
+                queue.append((key, q, la, ln))
+            else:
+                collect(items)
+                cached += 1
+    completed = cached
+
+    def flush():
+        if pending:
+            db.upsert_many(pending)
+            batch = [r["id"] for r in pending]
+            ids.extend(batch)
+            emit(batch)
+            pending.clear()
+
+    def select():
+        # Only publish after the last area fixes the nearest 120.
+        candidates = nearest()
+        selected.update(candidates)
+        ids.extend(k for k in candidates if k in fresh)
+        emit(ids.copy())
+        for key in candidates:
+            if key in details:
+                pending.append(details[key])
+            elif key not in fresh and not needs_detail(key):
+                p = found[key]
+                pending.append(_card_record(key, p, *_card_rating(p.get("text"))))
+        flush()
+        return [k for k in candidates if needs_detail(k) and k not in attempted]
+
+    todo = None if queue else select()
+    if not queue and not todo:
+        log(f"Google Maps: {cached} area tersimpan", areas_cached=cached, cached=sum(k in fresh for k in ids))
+        return ids
+
+    stop = _Stop()
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(headless=True)
         try:
             ctx = await browser.new_context(locale="id-ID", user_agent=UA, viewport={"width": 1280, "height": 900})
-            ctx.set_default_timeout(30000)
+            await ctx.route("**/*", lambda route: route.abort() if route.request.resource_type in ("media", "font")
+                            else route.continue_())
             pages = [await ctx.new_page() for _ in range(TABS)]
-            places = await _list_places(ctx, pages, lat, lng, radius_m, log, stop)
-            if stop.err:
-                raise stop.err
-            # only things that look like kos (putri included; the UI filters by type)
-            places = [p for p in places if _KOS_RE.search(p["name"] or "")]
-            places.sort(key=lambda p: haversine_m(lat, lng, p["lat"], p["lng"]))
-            places = places[:MAX_DETAILS]
-
-            ids, quick, todo = [], [], []
-            for p in places:
-                kos_id = f"gmaps:{p['pid']}"
-                if db.fresh(kos_id, CACHE_TTL_S):
-                    quick.append(kos_id)
-                    continue
-                rating, reviews = _card_rating(p.get("text"))
-                if rating is None or reviews < MIN_REVIEWS:
-                    db.upsert_kos(_card_record(kos_id, p, rating, reviews))
-                    quick.append(kos_id)
-                else:
-                    todo.append((kos_id, p))
-            ids += quick
-            emit(quick)
-            log(f"Google Maps: {len(places)} kos, {len(todo)} dibuka detailnya ({len(quick)} dari cache/kartu)")
-
-            pending, done = [], [0]
-            queue = list(todo)
+            tile_failures = 0
+            detail_total = len(todo or [])
+            done = 0
 
             async def worker(i):
-                while queue and not stop.err:
-                    kos_id, p = queue.pop(0)
-                    try:
-                        d = await _guarded(ctx, pages, i, _detail, p["href"])
-                    except Blocked as e:
-                        stop.err = e
+                nonlocal completed, failed, tile_failures, todo, done, detail_total
+                while not stop.err:
+                    check()
+                    if queue:
+                        key, q, la, ln = queue.pop(0)
+                        result = await _guarded(ctx, pages, i, _list_tile, q, la, ln)
+                        if result is None:
+                            failed += 1
+                            tile_failures += 1
+                        else:
+                            items, complete = result
+                            collect(items)
+                            if complete and items:
+                                db.cache_search(key, items)
+                        completed += 1
+                        log(f"Google Maps: area {completed}/{total}", stage="area", current=completed,
+                            total=total, areas_cached=cached)
+                        if completed == total:
+                            todo = select()
+                            detail_total = len(todo) + len(attempted)
+                            done = len(details) + failed - tile_failures
+                        await _sleep(0.6, 1.2)
+                        continue
+                    if todo is None:
+                        # Other tabs still cover the last tiles. Hold speculative details until selection.
+                        key = next((k for k in nearest() if k not in attempted and needs_detail(k)), None)
+                        if not key:
+                            return
+                    elif todo:
+                        key = todo.pop(0)
+                    else:
                         return
-                    done[0] += 1
-                    if d is not None:  # could not load this place: skip rather than store a broken record
-                        await asyncio.to_thread(db.upsert_kos, _detail_record(kos_id, p, d))
-                        ids.append(kos_id)
-                        pending.append(kos_id)
-                    if len(pending) >= EMIT_EVERY:
-                        batch = pending[:]
-                        pending.clear()
-                        await asyncio.to_thread(emit, batch)
-                    if done[0] % 5 == 0 or done[0] == len(todo):
-                        log(f"Google Maps: detail {done[0]}/{len(todo)}"
-                            f" (ulang {STATS['retry']}, tab diganti {STATS['tab_reset']})")
+                    attempted.add(key)
+                    p = found[key]
+                    d = await _guarded(ctx, pages, i, _detail, p["href"])
+                    if d:
+                        record = _detail_record(key, p, d)
+                        if todo is None:
+                            details[key] = record
+                        elif key in selected:
+                            pending.append(record)
+                    else:
+                        failed += 1
+                    if todo is not None:
+                        done += 1
+                        if len(pending) >= EMIT_EVERY:
+                            flush()
+                        if done % 5 == 0 or done == detail_total:
+                            log(f"Google Maps: detail {done}/{detail_total}", stage="detail", current=done,
+                                total=detail_total, cached=sum(k in fresh for k in ids))
                     await _sleep(0.8, 1.6)
 
-            await asyncio.gather(*(worker(i) for i in range(len(pages))))
-            emit(pending)
+            async def guarded_worker(i):
+                try:
+                    await worker(i)
+                except Exception as exc:
+                    stop.err = stop.err or exc
+
+            await asyncio.gather(*(guarded_worker(i) for i in range(TABS)))
+            flush()
             if stop.err:
                 raise stop.err
+            if failed:
+                raise RuntimeError(f"{failed} halaman tidak termuat. Hasil sebagian tersimpan.")
             return ids
         finally:
             try:
                 await asyncio.wait_for(browser.close(), 15)
-            except Exception:
+            except (asyncio.TimeoutError, PlaywrightError):
                 pass
 
 
-def scan(lat, lng, radius_m, log, emit=None):
-    """Blocking entry point. emit(ids) is called with new result ids as they are stored."""
-    emit = emit or (lambda ids: None)
-    # async Playwright needs its own event loop; run it in a fresh thread so it never clashes with
-    # a sync Playwright session the caller may have open.
+def scan(lat, lng, radius_m, log, emit=None, *, check=lambda: None, force=False):
+    def report(msg, **fields):
+        if emit:
+            log(msg, **fields)
+        else:
+            log(msg)
+
     with ThreadPoolExecutor(1, thread_name_prefix="gmaps") as ex:
-        return ex.submit(asyncio.run, _scan(lat, lng, radius_m, log, emit)).result()
+        return ex.submit(asyncio.run, _scan(lat, lng, radius_m, report, emit or (lambda ids: None), check, force)).result()

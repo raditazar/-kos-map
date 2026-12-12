@@ -80,7 +80,7 @@ def combine(members):
         "photos": photos[:16],
         "sources": sorted({m["source"] for m in members}, key=lambda s: SOURCE_RANK.get(s, 9)),
         "members": [{
-            "id": m["id"], "source": m["source"], "name": m["name"], "gender": m["gender"], "price": m.get("price"),
+            "id": m["id"], "fetched_at": m.get("fetched_at"), "source": m["source"], "name": m["name"], "gender": m["gender"], "price": m.get("price"),
             "price_note": m.get("price_note"), "url": m.get("url"), "facilities": m.get("facilities"),
             "facilities_raw": m.get("facilities_raw"), "room_size": m.get("room_size"),
             "available_room": m.get("available_room"), "description": m.get("description"),

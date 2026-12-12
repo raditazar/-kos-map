@@ -5,13 +5,14 @@ reads the decrypted results from its Vuex store. Room pages embed `var detail = 
 detail fetching is plain HTTP.
 """
 import json
+import threading
 import re
 from concurrent.futures import ThreadPoolExecutor
 
 from .. import db
 from ..facilities import normalize_labels, from_text
 from ..geo import bbox, haversine_m
-from .base import Blocked, CACHE_TTL_S, check_block, http_client, polite_sleep
+from .base import Blocked, CACHE_TTL_S, check_block, checked_html, http_client, polite_sleep
 
 GENDER = {0: "campur", 1: "putra", 2: "putri"}
 MAX_PAGES = 15  # 20 rooms per page
@@ -37,8 +38,10 @@ _FETCH_JS = """async ([bb, gender, price, offset]) => {
 }"""
 
 
-def list_rooms(page, lat, lng, radius_m, price_min, price_max, log):
-    page.goto("https://mamikos.com/cari", wait_until="domcontentloaded")
+def list_rooms(page, lat, lng, radius_m, price_min, price_max, log, on_page=None, check=lambda: None, cache_key=None):
+    resp = page.goto("https://mamikos.com/cari", wait_until="domcontentloaded")
+    if resp and resp.status == 429:
+        raise Blocked("Mamikos membatasi permintaan. Coba lagi nanti.")
     check_block(page.content(), page.url)
     page.wait_for_selector(".kost-rc__content", timeout=30000)
     if not page.evaluate(_STORE_JS):
@@ -46,15 +49,20 @@ def list_rooms(page, lat, lng, radius_m, price_min, price_max, log):
     bb = bbox(lat, lng, radius_m)
     seen, rooms = set(), []
     for p in range(MAX_PAGES):
+        check()
         res = page.evaluate(_FETCH_JS, [bb, [0, 1, 2], [price_min, price_max], p])
         new = [r for r in res["rooms"] if r["id"] not in seen]
         for r in new:
             seen.add(r["id"])
             rooms.append(r)
+        if on_page:
+            on_page(new, res["total"])
         log(f"Mamikos: daftar halaman {p + 1}, {len(rooms)} dari {res['total']} kos")
         if not new or not res["hasMore"] or len(rooms) >= res["total"]:
             break
         polite_sleep(1.0, 2.0)
+    if cache_key and rooms and (not res["hasMore"] or len(rooms) >= res["total"]):
+        db.cache_search(cache_key, rooms)
     return rooms
 
 
@@ -115,42 +123,97 @@ def to_record(d, phone, url):
     }
 
 
-def fetch_details(rooms, log, workers=3):
-    client = http_client()
-    done = {"n": 0}
+def scan(page, lat, lng, radius_m, price_min, price_max, log, emit=None, *, check=lambda: None,
+         force=False, cache_key=None, cached_rooms=None):
+    cache = {} if force else db.fresh_locations("mamikos", CACHE_TTL_S)
+    keep, pending = [], []
+    halted = threading.Event()
+    errors = []
+    total = done = hits = 0
 
-    def one(r):
-        kos_id = f"mamikos:{r['id']}"
-        if db.fresh(kos_id, CACHE_TTL_S):
-            return kos_id
-        polite_sleep(0.3, 1.0)
-        resp = client.get(r["url"])
-        check_block(resp.text, str(resp.url))
-        d, phone = _parse_detail(resp.text)
-        if not d:
-            return None
-        db.upsert_kos(to_record(d, phone, r["url"]))
-        return kos_id
+    def checkpoint():
+        check()
+        if halted.is_set():
+            if isinstance(errors[0], Blocked):
+                raise Blocked(str(errors[0]))
+            raise RuntimeError(str(errors[0]))
 
-    ids = []
-    with ThreadPoolExecutor(workers) as ex:
-        for kos_id in ex.map(one, rooms):
-            done["n"] += 1
-            if kos_id:
-                ids.append(kos_id)
-            if done["n"] % 10 == 0 or done["n"] == len(rooms):
-                log(f"Mamikos: detail {done['n']}/{len(rooms)}")
-    client.close()
-    return ids
+    def fetch(room):
+        try:
+            checkpoint()
+            polite_sleep(0.8, 1.6)
+            checkpoint()
+            resp = client.get(room["url"])
+            if resp.status_code in (404, 410):
+                return None
+            d, phone = _parse_detail(checked_html(resp))
+            return to_record(d, phone, room["url"]) if d else None
+        except Exception as exc:
+            errors.append(exc)
+            halted.set()
+            raise
 
+    def publish(locations):
+        ids = [key for key, (la, ln) in locations.items() if la is not None and ln is not None
+               and haversine_m(lat, lng, la, ln) <= radius_m]
+        keep.extend(ids)
+        if emit:
+            emit(ids)
+            log(f"Mamikos: detail {done}/{total}", stage="detail", current=done, total=total, cached=hits)
 
-def scan(page, lat, lng, radius_m, price_min, price_max, log):
-    rooms = list_rooms(page, lat, lng, radius_m, price_min, price_max, log)
-    ids = fetch_details(rooms, log)
-    # bbox is a square; keep only what is inside the circle
-    keep = []
-    for kos_id in ids:
-        k = db.get_kos(kos_id)
-        if k and k["lat"] and haversine_m(lat, lng, k["lat"], k["lng"]) <= radius_m * 1.05:
-            keep.append(kos_id)
+    def save(records):
+        if records:
+            db.upsert_many(records)
+            publish({r["id"]: (r["lat"], r["lng"]) for r in records})
+            records.clear()
+
+    def drain(wait=False):
+        nonlocal done
+        records = []
+        try:
+            for future in list(pending):
+                if not wait and not future.done():
+                    continue
+                pending.remove(future)
+                record = future.result()
+                done += 1
+                if record:
+                    records.append(record)
+                if len(records) >= 8:
+                    save(records)
+        finally:
+            save(records)
+
+    def enqueue(rooms, count):
+        nonlocal total, done, hits
+        total = count
+        cached = {}
+        for r in rooms:
+            key = f"mamikos:{r['id']}"
+            if key in cache:
+                cached[key] = cache[key]
+            else:
+                pending.append(pool.submit(fetch, r))
+        hits += len(cached)
+        done += len(cached)
+        publish(cached)
+        drain()
+
+    if cached_rooms and all(f"mamikos:{room['id']}" in cache for room in cached_rooms):
+        total = hits = done = len(cached_rooms)
+        publish({key: cache[key] for key in (f"mamikos:{room['id']}" for room in cached_rooms)})
+        return keep
+
+    with http_client() as client, ThreadPoolExecutor(2) as pool:
+        try:
+            if cached_rooms is not None:
+                rooms = cached_rooms
+                enqueue(rooms, len(rooms))
+            else:
+                rooms = list_rooms(page, lat, lng, radius_m, price_min, price_max, log, enqueue, checkpoint, cache_key)
+            total = len(rooms)
+            drain(True)
+        finally:
+            for future in pending:
+                future.cancel()
     return keep
